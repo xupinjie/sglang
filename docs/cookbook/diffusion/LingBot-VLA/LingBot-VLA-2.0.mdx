@@ -52,7 +52,9 @@ RoboTwin uses a CUDA graph by default for the ten action denoising steps. Base u
 
 For a single eager request, set `runtime.cuda_graph` to `false` in the HTTP request or `enable_cuda_graph` to `false` in the OpenPI observation.
 
-Each API request carries one observation. For a single robot, keep the default batch size of one. For independent clients, set `--batching-max-size 4` to let compatible requests share one prefix forward and one batched denoising loop. Ten-step batches of two and four can capture their own action graphs on first use, consuming extra GPU memory only when used. Other grouped sizes run eagerly. Grouped calls do not replace the single-observation graph. Batch shape can affect floating-point results; validate action quality on your workload before enabling batching.
+With CUDA graphs enabled, BF16 batches of one or two observations can replay the vision and text prefix together in one context graph. FP32 and larger batches run the prefix eagerly. The prefix cache holds two input shapes by default, enough for both batch sizes at the standard resolution. Camera and text masks are refreshed on each replay. When the cache is full, a new eligible shape replaces the least recently used graph. Set `prefix_cuda_graph_max_entries` in the pipeline config to change the capacity or set it to `0` to disable prefix graphs.
+
+Each API request carries one observation. For a single robot, keep the default batch size of one. For independent clients, set `--batching-max-size 4` to let compatible requests share one prefix forward and one batched denoising loop. Ten-step batches of two and four can capture their own action graphs on first use, consuming extra GPU memory only when used. Other grouped sizes run the denoising loop eagerly. Grouped calls do not replace the single-observation action graph. Batch shape can affect floating-point results; validate action quality on your workload before enabling batching.
 
 ## 3. Request actions
 

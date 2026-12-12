@@ -66,9 +66,15 @@ def test_model_and_request_contract(
     args = make_server(tmp_path, normalized)
     assert get_non_diffusers_pipeline_name(args.model_path) == "LingBotVLA2Pipeline"
     metadata = action_metadata(args)
-    assert metadata["capabilities"]["cuda_graph"] is graph_available
+    assert metadata["capabilities"]["cuda_graph"] is True
     args.pipeline_config.enable_action_cuda_graph = False
     assert action_metadata(args)["capabilities"]["cuda_graph"] is False
+    args.pipeline_config.enable_action_cuda_graph = True
+    args.pipeline_config.dit_precision = "fp32"
+    assert action_metadata(args)["capabilities"]["cuda_graph"] is graph_available
+    args.pipeline_config.dit_precision = "bf16"
+    args.pipeline_config.prefix_cuda_graph_max_entries = 0
+    assert action_metadata(args)["capabilities"]["cuda_graph"] is graph_available
     width = 55 if normalized else 14
     camera = "camera_top" if normalized else "cam_high"
     assert metadata["input"]["image_keys"][0] == camera
@@ -252,6 +258,13 @@ def test_rejects_multi_gpu(tmp_path):
     args = make_server(tmp_path)
     args.tp_size = 2
     with pytest.raises(ValueError, match="one GPU"):
+        args.pipeline_config.validate_server_args(args)
+
+
+def test_rejects_negative_prefix_graph_capacity(tmp_path):
+    args = make_server(tmp_path)
+    args.pipeline_config.prefix_cuda_graph_max_entries = -1
+    with pytest.raises(ValueError, match="prefix_cuda_graph_max_entries"):
         args.pipeline_config.validate_server_args(args)
 
 

@@ -204,9 +204,12 @@ def test_rejects_incomplete_and_incompatible_shards(tmp_path, bad_input, error):
 
 
 @pytest.mark.parametrize("arch", [(7, 5), (8, 0), (8, 9), (9, 0), (10, 0), (12, 0)])
-def test_base_loader_selects_cuda_experts_and_graph(tmp_path, monkeypatch, arch):
+@pytest.mark.parametrize("dtype", [torch.bfloat16, torch.float32])
+def test_base_loader_selects_cuda_experts_and_graph(tmp_path, monkeypatch, arch, dtype):
     # An empty module exercises the CUDA loader settings on CPU-only machines.
     model = nn.Module()
+    model.prefix_model = nn.Module()
+    model.prefix_model.context_graph = None
     model.action_graph = None
 
     def initialize(cls, kwargs, dtype, device):
@@ -233,9 +236,14 @@ def test_base_loader_selects_cuda_experts_and_graph(tmp_path, monkeypatch, arch)
             revision=None,
             device="cuda",
             inputs_normalized=True,
+            dtype=dtype,
             enable_action_cuda_graph=True,
         )
         assert (model.action_graph is not None) == (arch >= (8, 0))
+        if dtype == torch.bfloat16:
+            assert model.prefix_model.context_graph.cache_info().max_entries == 2
+        else:
+            assert model.prefix_model.context_graph is None
         assert cudnn.allow_tf32
         assert matmul.allow_tf32
     finally:
@@ -255,7 +263,10 @@ def test_pipeline_loads_entire_policy_in_requested_precision(
     pipeline = object.__new__(lingbot_vla_v2.LingBotVLA2Pipeline)
     pipeline.model_path = "robbyant/lingbot-vla-v2-6b"
     config = SimpleNamespace(
-        inputs_normalized=True, dit_precision=option, enable_action_cuda_graph=False
+        inputs_normalized=True,
+        dit_precision=option,
+        enable_action_cuda_graph=False,
+        prefix_cuda_graph_max_entries=3,
     )
     args = SimpleNamespace(pipeline_config=config, revision="release")
     assert pipeline.load_modules(args) == {"policy": load.return_value}
@@ -266,6 +277,7 @@ def test_pipeline_loads_entire_policy_in_requested_precision(
         inputs_normalized=True,
         dtype=dtype,
         enable_action_cuda_graph=False,
+        prefix_cuda_graph_max_entries=3,
     )
 
 
@@ -407,6 +419,81 @@ def test_request_bypasses_ten_step_graph(tiny_policy, observation):
     actual = tiny_policy.predict(observation, **args, enable_cuda_graph=False)
     tiny_policy.action_graph.run.assert_not_called()
     torch.testing.assert_close(actual, expected, atol=0, rtol=0)
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="requires CUDA graphs")
+@pytest.mark.parametrize("tiny_policy", [torch.bfloat16], indirect=True)
+def test_context_graph_replays_across_camera_masks_and_batch_sizes(
+    tiny_policy, observation
+):
+    from sglang.multimodal_gen.runtime.vla.cuda_graph import VLATensorGraphRunner
+
+    model = tiny_policy.cuda()
+    model.device = torch.device("cuda")
+    prefix = model.prefix_model
+    prefix.context_graph = VLATensorGraphRunner("context", enabled=True, max_entries=2)
+    samples = []
+    cases = (
+        ((1, 0, 1), (8, 0, 0)),
+        ((0, 1, 1), (9, 10, 0)),
+        ((1, 1, 1), (10, 11, 12)),
+    )
+    for i, (mask, tokens) in enumerate(cases):
+        sample = {k: v.clone() for k, v in observation.items()}
+        sample["images"] = torch.cat(
+            [sample["images"] + i + camera for camera in range(3)], dim=1
+        )
+        sample["image_grid_thw"] = sample["image_grid_thw"].repeat(1, 3, 1)
+        sample["img_masks"] = torch.tensor([mask], dtype=torch.bool)
+        sample["lang_tokens"] = torch.tensor([tokens])
+        sample["lang_masks"] = sample["lang_tokens"] != 0
+        samples.append(sample)
+
+    # Use the original boolean-index update as the eager reference. Each camera
+    # in the tiny model contributes [start, one patch, end].
+    def save_features(_module, _args, output):
+        features.append(output)
+        return torch.zeros_like(output)
+
+    def add_visible_features(_module, args):
+        hidden = args[0]
+        visual_positions = torch.zeros_like(hidden[..., 0], dtype=torch.bool)
+        visual_positions[:, [1, 4, 7]] = camera_mask
+        hidden[visual_positions] += features[0][camera_mask.flatten()]
+
+    merger = prefix.qwen.visual.deepstack_merger_list[0]
+    next_norm = prefix.qwen.language_model.layers[1].input_layernorm
+    one, two, three = samples
+    short = one.copy()
+    for key in ("lang_tokens", "lang_masks"):
+        short[key] = one[key][:, :-1]
+    for batch in (
+        [one],
+        [two, one],
+        [one, two],
+        [three],
+        [short],  # BS1 was the most recent hit, so this new shape evicts BS2.
+        [one],
+        [two, one],
+        [one, two, three],
+    ):
+        args = (batch, [None] * len(batch), range(len(batch)), 2)
+        camera_mask = torch.cat([obs["img_masks"] for obs in batch]).to(model.device)
+        features = []
+        contexts = []
+        with prefix.register_forward_hook(lambda mod, args, out: contexts.append(out)):
+            with (
+                merger.register_forward_hook(save_features),
+                next_norm.register_forward_pre_hook(add_visible_features),
+            ):
+                expected = model.predict_grouped(*args, enable_cuda_graph=False)
+            actual = model.predict_grouped(*args)
+        torch.testing.assert_close(actual, expected, rtol=0, atol=0)
+        # Compare every layer's K/V, the attention mask, and the action RoPE offset.
+        torch.testing.assert_close(contexts[1], contexts[0], rtol=0, atol=0)
+    info = prefix.context_graph.cache_info()
+    assert (info.captures, info.hits, info.misses) == (4, 3, 4)
+    assert info.evictions == 2 and info.failures == 0
 
 
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="requires CUDA graphs")
